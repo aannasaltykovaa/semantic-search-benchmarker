@@ -1,56 +1,117 @@
-# AI assistance and audit log
+# AI prompt and code review
 
-## Provenance
+I used ChatGPT to build a search engine for PostgreSQL documentation and review the code. The app compares BM25 keyword search with dense vector search. It uses a local MiniLM model to create embeddings and FAISS to search them.
 
-This project was generated with ChatGPT using a supplied semantic-search assignment specification. The implementation uses PostgreSQL documentation, a free local embedding model, and FAISS. The findings and fixes below were produced during AI-assisted review.
+## Starter prompt from the assignment
 
-Two genuine review findings are documented first. Earlier intentionally seeded regression examples are separately labeled and are not accidental discoveries.
+Source: *Semantic Document Search Engine & Empirical Retrieval Benchmarking*, Step 2, pages 4–5. This is the sample prompt provided in the assignment. The exact wording of the original chat request wasn't saved.
 
-## Actual review findings
+````text
+You are a Staff Information Retrieval and Search Engineer. I need a modular Python 3.11+ semantic search and evaluation pipeline that indexes technical Markdown documentation, evaluates multiple chunking strategies, and benchmarks dense vector retrieval against BM25 keyword search.
 
-### A. Markdown-escaped identifiers mismatch plain queries
+Requirements:
+1. Ingestion & Chunking (src/chunking.py):
+- Implement `FixedSizeChunker(chunk_size: int, chunk_overlap: int)` that splits text on whitespace/tokens using `tiktoken`.
+- Implement `StructureAwareChunker()` that splits on Markdown headers (#, ##, ###) while preserving code blocks (```) intact inside their parent sections.
+- Each chunk must be a Pydantic model `DocumentChunk` with: chunk_id (str), content (str), metadata (dict with header hierarchy, line numbers), and parent_doc (str).
 
-The downloaded PostgreSQL Markdown contains identifiers such as `pg\_dump`, but a person types `pg_dump`. Even with one shared tokenizer, the backslash split the corpus identifier into two tokens while the query remained one token. This was discovered by inspecting the corpus after the first benchmark, not planted in advance.
+2. Dual Indexing (src/indexer.py):
+- Dense Vector Store: Use ChromaDB (or LanceDB/FAISS) to embed and store chunks using OpenAI's `text-embedding-3-small` or HuggingFace `all-MiniLM-L6-v2`.
+Normalize embeddings to unit length for cosine distance.
+- Sparse Keyword Index: Use `rank_bm25.BM25Okapi` with tokenized, lower-cased, punctuation-stripped text.
 
-The regression `test_markdown_escaped_identifier_matches_plain_query` failed. The fix normalizes Markdown-escaped underscores before tokenization. This is especially relevant to the exact-identifier part of the assignment. Source Markdown is kept unchanged for evidence-span matching.
+3. Benchmark Engine (src/benchmarker.py):
+- Ingest an evaluation dataset `eval_queries.json` with queries and target ground-truth chunk_ids or source header names.
+- Implement retrieval evaluation computing:
+- Hit Rate@K (fraction of queries where target chunk appears in top-K)
+- Recall@K
+- Mean Reciprocal Rank (MRR@K = average of 1 / rank of first relevant chunk)
+- Latency (p50 and p95 query latency in milliseconds)
+- Benchmark 4 configurations across the same dataset:
+1. BM25 (Baseline)
+2. Dense Vector (Small Chunks: 256 tokens)
+3. Dense Vector (Large Chunks: 1024 tokens)
+4. Dense Vector (Structure-Aware Chunking)
 
-### B. Incorrect closing code-fence recognition
+4. Clean Code Standards:
+- Typed functions, clear docstrings, and decoupled search interfaces returning a standardized `SearchResult` model.
 
-Review of the structure parser found that any matching backtick prefix could close a code fence, even with a non-whitespace suffix. A line such as triple-backticks followed by `python` inside an already-open fence is not a valid closing fence. The old code closed the block anyway and incorrectly interpreted a later `#` line as a section heading, splitting the code.
+Provide production-grade, well-commented code split into `chunking.py`, `indexer.py`, and `benchmarker.py`.
+````
 
-The regression `test_fence_with_suffix_is_not_a_closing_fence` failed with three chunks instead of two. The fix also requires the remainder of a closing-fence line to be whitespace. These findings, their failing tests, and the fixes were produced during AI-assisted review.
+## Two bugs found during AI-assisted review
 
-Evidence: `audit/chunking_before_review.py`, `audit/indexer_before_review.py`, `reports/review_failures.txt` (two failures), `audit/review_fixes.diff`, and `reports/final_tests.txt`.
+### 1. BM25 missed an exact match for pg_dump
 
-## Reusable baseline prompt
+After the first benchmark, we found that some PostgreSQL documents stored the command as `pg\_dump`. A user would type `pg_dump`. The backslash caused the tokenizer to split the command in the document into two pieces, while the search query kept it as one. That made it harder for BM25 to find the exact command.
 
-The following is a reconstruction of the implemented specification, not a verbatim additional user prompt:
+**Before** in `src/indexer.py`
 
-> Build a modular Python semantic-search-benchmarker for PostgreSQL technical documentation. Compare BM25 with FAISS cosine search using all-MiniLM-L6-v2. Include 256-token windows with 32 overlap, 1024-token windows with 128 overlap, and header-aware sections that preserve fenced code. Use Pydantic models, source-text evidence labels, Hit Rate/Recall/MRR at 3/5/10, latency percentiles, a Streamlit comparator, failure analysis, tests, Docker, and transparent reporting. Avoid API-key requirements and silent embedding truncation.
+```python
+return re.findall(r"\w+", text.casefold())
+```
 
-## Earlier seeded regression examples (not accidental findings)
+**After**
 
-### 1. BM25 tokenization asymmetry
+```python
+return re.findall(r"\w+", text.replace("\\_", "_").casefold())
+```
 
-`audit/indexer_initial.py` lowercases corpus tokens, but passes `query.split()` to BM25. An uppercase identifier followed by punctuation receives a zero score. A rank-only assertion initially failed to detect this because tied zero scores happened to place the expected document first. The score assertion exposes the flaw.
+The tokenizer now removes the backslash before an escaped underscore. Both versions of the command produce the same token. The original Markdown stays intact so the benchmark can still locate the exact passage.
 
-Fix in `src/indexer.py`: use `tokenize(query)`, the same function used for document indexing. Test: `test_exact_identifier_and_case_punctuation` checks both rank and positive score.
+The test `test_markdown_escaped_identifier_matches_plain_query` failed before the change and passed afterward.
 
-### 2. MRR / Hit Rate outside top K
+### 2. The chunker split a code example in the middle
 
-`audit/benchmarker_initial.py` searches the entire ranking for a relevant result. A relevant result at rank 3 incorrectly earns Hit Rate 1 and MRR 1/3 when K is 2.
+The structure-aware chunker uses Markdown headings to decide where a new section starts. It also tracks when it's inside a code block, since a line starting with `#` could be a Python comment.
 
-Fix in `src/benchmarker.py`: enumerate only `matches[:k]`. Test: `test_top_k_cutoff` requires zero for a match outside K. Misses return zero, avoiding division by zero. Duplicate evidence in overlapping chunks is counted once for recall.
+The old code treated three backticks followed by the word `python` as the end of an open code block. That made the next comment look like a heading. The test produced three chunks when there should have been two.
 
-Evidence: `reports/initial_audit_tests.txt` has two failing tests; `reports/final_tests.txt` records the corrected suite. Exact before/after changes are in `audit/fixes.diff`.
+**Before** in `src/chunking.py`
 
-## Additional design review
+```python
+elif value[0] == fence[0] and len(value) >= len(fence):
+    fence = None
+```
 
-- Ground truth uses a document filename plus a unique source-text span. No labels contain chunk array positions. `validate_labels` rejects ambiguous/missing spans. The complete answer span must be contained in a result to receive credit.
-- Both query and document vectors are normalized. FAISS IndexFlatIP returns inner-product similarity, sorted descending. It is exact search, not ANN. Synthetic vectors test ranking independently of the real-model integration test.
-- A Markdown state machine ignores headings within backtick or tilde code fences. Structure-aware splitting preserves complete sections, including code blocks. Fixed windows intentionally may split a code block; this is a documented baseline limitation, not a promise that all chunkers preserve code.
-- MiniLM has a short context limit. Long chunks are split into model-sized windows, embedded, and combined with token-weighted pooling before normalization. This avoids simply discarding the end of 1024-token chunks, but pooling can still dilute fine details.
-- Twenty AI-proposed evaluation queries were authored before the benchmark. There are ten identifier/keyword queries and ten conceptual queries. They are not independently human-validated. No result-driven rewriting was used to force an engine to win.
-- Current queries each have one labeled evidence span, so Recall@K equals Hit Rate@K. The metric implementation supports multiple spans and tests partial recall, but the provided dataset does not demonstrate that distinction.
-- Ground truth is intentionally limited to the labeled passage. Equivalent answers elsewhere may be counted as nonrelevant; incomplete relevance judgments limit the interpretation of the results.
-- Fixed windows store the exact tiktoken token intervals. Their text uses original source character boundaries to avoid replacement characters when a token boundary occurs inside a multi-byte character; in that edge case displayed text can differ slightly from the nominal token interval. ASCII overlap is verified exactly.
+**After**
+
+```python
+elif (value[0] == fence[0] and len(value) >= len(fence)
+      and not line[marker.end():].strip()):
+    fence = None
+```
+
+The added condition checks what comes after the closing marker. The block closes only if the rest of the line is empty or contains just whitespace. The comment now stays inside the code example.
+
+The test `test_fence_with_suffix_is_not_a_closing_fence` passed after the fix.
+
+The earlier code is in `audit/indexer_before_review.py` and `audit/chunking_before_review.py`. The two failing tests are in `reports/review_failures.txt`, and the exact changes are in `audit/review_fixes.diff`.
+
+## Two examples added on purpose to test the code
+
+These earlier examples were introduced deliberately to check whether the tests could catch common mistakes.
+
+### 1. Processing search terms differently from documents
+
+In `audit/indexer_initial.py`, the code converted document text to lowercase but used `query.split()` for the search. An uppercase command followed by punctuation could get a score of zero. Checking the rank alone missed this because all the results tied at zero and the expected document happened to come first.
+
+The fix in `src/indexer.py` uses `tokenize(query)` so both sides follow the same rules. The test `test_exact_identifier_and_case_punctuation` checks that the correct result ranks first and has a positive score.
+
+### 2. Giving credit for results outside the top K
+
+In `audit/benchmarker_initial.py`, the evaluator checked every result. If K was 2 and the correct answer came third, the evaluator still recorded a hit and a reciprocal rank of 1/3. Both should have been zero.
+
+The fix in `src/benchmarker.py` checks only `matches[:k]`. The test `test_top_k_cutoff` verifies that an answer outside the cutoff gets zero credit. The evaluator also counts repeated copies of the same evidence only once when calculating recall.
+
+The earlier test results are in `reports/initial_audit_tests.txt`. The changes are in `audit/fixes.diff`. All 11 tests passed in `reports/final_tests.txt`.
+
+## Design choices and limitations
+
+- **Chunk sizes.** The 256-token chunks overlap by 32 tokens. The 1,024-token chunks overlap by 128. Fixed windows can cut through code examples. The structure-aware version keeps sections together and ignores headings inside code blocks marked by backticks or tildes.
+- **Answer labels.** Each expected answer uses a filename and an exact passage from the source. This lets the benchmark compare different chunk sizes even when chunk IDs change. `validate_labels` rejects missing or ambiguous passages. A result earns credit only if it contains the full passage, so an equally good answer elsewhere can be missed.
+- **Search scores.** The app normalizes both query and document vectors. FAISS uses `IndexFlatIP` for exact search. With normalized vectors, the inner product equals cosine similarity, so higher scores rank first. Tests use both sample vectors and the real embedding model.
+- **Long documents.** MiniLM can only read a limited number of tokens at once. The app splits long chunks into smaller windows, embeds each one, and combines them using token counts as weights. This includes the end of the chunk, although combining vectors can make individual details harder to find.
+- **Evaluation questions.** AI proposed 10 keyword questions and 10 conceptual questions before the benchmark. They were kept the same across runs and received no independent human review.
+- **Recall and hit rate.** Each question has one labeled answer, so Recall@K and Hit Rate@K are equal for this dataset. A separate test checks partial recall when a question has multiple answers.
+- **Text boundaries.** The fixed-size chunker records the exact token positions from `tiktoken`. If a boundary falls inside a multibyte character, the displayed text can shift slightly to keep the character readable. The tests verify the exact overlap for ASCII text.
